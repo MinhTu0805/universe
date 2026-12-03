@@ -4,6 +4,7 @@
   if (prev) { prev.remove(); document.documentElement.style.overflow = ''; return; }
 
   const NS = 'http://www.w3.org/2000/svg';
+  const XLINK = 'http://www.w3.org/1999/xlink';
   const SHAPES = new Set(['path', 'circle', 'rect', 'ellipse', 'line', 'polyline', 'polygon', 'text']);
   const KIND = { inline: 'Nhúng', img: 'Hình ảnh', bg: 'Nền CSS', sprite: 'Sprite' };
   const ser = new XMLSerializer();
@@ -38,11 +39,38 @@
   const slug = s => (String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd')
     .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'svg').slice(0, 48);
   const round = n => Math.round(n * 100) / 100;
+  const ANIM_RE = /<animate|<animateTransform|<animateMotion|<set\s|@keyframes|animation(-name)?\s*:/i;
+
+  /* ---------- Chữ ký để lọc trùng ---------- */
+  const GEOM = ['d', 'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'width', 'height', 'points', 'x1', 'y1', 'x2', 'y2',
+    'transform', 'viewBox', 'values', 'from', 'to', 'dur', 'attributeName', 'type'];
+  function signature(code) {
+    try {
+      const doc = new DOMParser().parseFromString(code, 'image/svg+xml');
+      const r = doc.documentElement;
+      if (r.localName !== 'svg' || doc.querySelector('parsererror')) return null;
+      const out = [];
+      const walk = e => {
+        out.push(e.localName);
+        for (const a of GEOM) {
+          if (e === r && (a === 'width' || a === 'height')) continue; // cùng icon khác cỡ vẫn là trùng
+          const v = e.getAttribute(a);
+          if (v != null) out.push(a + '=' + v.replace(/\s+/g, ' ').trim());
+        }
+        if (e.localName === 'text') out.push(e.textContent.replace(/\s+/g, ' ').trim());
+        [...e.children].forEach(walk);
+      };
+      walk(r);
+      return out.join('|');
+    } catch { return null; }
+  }
 
   /* ---------- Thu thập ---------- */
   const items = [];
   const seen = new Set();
+  const sigMap = new Map();
   const counters = { inline: 0, img: 0, bg: 0, sprite: 0 };
+  const extCache = new Map();
 
   function parseDims(code) {
     try {
@@ -63,11 +91,49 @@
       const d = parseDims(it.code);
       if (d === null) return;
       Object.assign(it, d);
+      if (it.anim == null) it.anim = ANIM_RE.test(it.code);
     }
     seen.add(key);
     it.id = items.length;
     it.uri = it.code ? dataUri(it.code) : it.url;
+    const sig = it.code ? (signature(it.code) || it.code) + (it.anim ? '#anim' : '') : 'url:' + it.url;
+    const first = sigMap.get(sig);
+    if (first) { it.dupOf = first.id; first.dups = (first.dups || 0) + 1; }
+    else sigMap.set(sig, it);
     items.push(it);
+  }
+
+  /* ---------- CSS hiệu ứng từ trang ---------- */
+  const KEEP = /^(animation|transition|transform|stroke-dash|offset|opacity$)/;
+  let cssDb = null;
+  function buildCssDb() {
+    const rules = [], kf = new Map();
+    const walk = list => {
+      for (const r of list) {
+        if (r.type === 1) {
+          const st = r.style;
+          let decl = '';
+          for (let k = 0; k < st.length; k++) {
+            const p = st[k];
+            if (KEEP.test(p)) decl += `${p}:${st.getPropertyValue(p)}${st.getPropertyPriority(p) ? '!important' : ''};`;
+          }
+          if (decl) rules.push({ sel: r.selectorText, decl });
+        } else if (r.type === 7) {
+          kf.set(r.name, r.cssText);
+        } else if (r.type === 4) {
+          try { if (matchMedia(r.media.mediaText).matches) walk(r.cssRules); } catch {}
+        } else if (r.type === 12) {
+          try { if (CSS.supports(r.conditionText)) walk(r.cssRules); } catch {}
+        }
+      }
+    };
+    for (const sh of document.styleSheets) {
+      let list;
+      try { list = sh.cssRules; } catch { continue; }
+      if (sh.ownerNode && sh.ownerNode.closest && sh.ownerNode.closest('svg')) continue;
+      walk(list);
+    }
+    cssDb = { rules, kf };
   }
 
   function fixRefs(root) {
@@ -91,13 +157,53 @@
     }
   }
 
-  function normalize(svg) {
+  // <use href="sprite.svg#id"> trỏ tới file ngoài -> nhúng symbol vào
+  async function inlineExternalUse(clone) {
+    for (const u of [...clone.querySelectorAll('use')]) {
+      const href = u.getAttribute('href') || u.getAttributeNS(XLINK, 'href') || '';
+      if (!href || href[0] === '#') continue;
+      const [file, id] = href.split('#');
+      if (!id) continue;
+      try {
+        const abs = new URL(file, location.href).href;
+        let txt = extCache.get(abs);
+        if (txt === undefined) { txt = await fetchSvg(abs); extCache.set(abs, txt); }
+        if (!txt) continue;
+        const doc = new DOMParser().parseFromString(txt, 'image/svg+xml');
+        const t = doc.querySelector(`[id="${CSS.escape(id)}"]`);
+        if (!t) continue;
+        const defs = clone.querySelector(':scope > defs') || clone.insertBefore(document.createElementNS(NS, 'defs'), clone.firstChild);
+        defs.appendChild(document.importNode(t, true));
+        u.setAttribute('href', '#' + id);
+        u.removeAttribute('xlink:href');
+      } catch {}
+    }
+  }
+
+  async function normalize(svg) {
+    if (!cssDb) buildCssDb();
     const clone = svg.cloneNode(true);
     const A = [svg, ...svg.querySelectorAll('*')], B = [clone, ...clone.querySelectorAll('*')];
+    let anim = !!svg.querySelector('animate,animateTransform,animateMotion,set');
+    const usedKf = new Set();
+    let css = '';
+
     A.forEach((s, i) => {
       const d = B[i];
       [...d.attributes].forEach(a => /^on/i.test(a.name) && d.removeAttribute(a.name));
       if (s.localName === 'script') { d._rm = 1; return; }
+
+      // Giữ lại CSS animation/transition áp từ stylesheet của trang
+      let decls = '';
+      for (const r of cssDb.rules) {
+        let m = false;
+        try { m = s.matches(r.sel); } catch {}
+        if (m) decls += r.decl;
+      }
+      if (decls) { d.setAttribute('data-sx', i); css += `[data-sx="${i}"]{${decls}}\n`; }
+      const an = getComputedStyle(s).animationName;
+      if (an && an !== 'none') { anim = true; an.split(',').forEach(n => usedKf.add(n.trim())); }
+
       if (!SHAPES.has(s.localName) || s.closest('defs,symbol,clipPath,mask,pattern,marker')) return;
       const cs = getComputedStyle(s);
       const set = (a, v) => { if (v && !d.hasAttribute(a) && !d.style.getPropertyValue(a)) d.setAttribute(a, v); };
@@ -110,6 +216,13 @@
       }
     });
     B.filter(e => e._rm).forEach(e => e.remove());
+
+    usedKf.forEach(n => { const k = cssDb.kf.get(n); if (k) css += k + '\n'; });
+    if (css) {
+      const st = document.createElementNS(NS, 'style');
+      st.textContent = css;
+      clone.insertBefore(st, clone.firstChild);
+    }
 
     if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', NS);
     if (!clone.getAttribute('viewBox')) {
@@ -125,10 +238,11 @@
       if (bad(clone.getAttribute('width'))) clone.setAttribute('width', vb[2]);
       if (bad(clone.getAttribute('height'))) clone.setAttribute('height', vb[3]);
     }
-    const st = clone.getAttribute('style');
-    if (st) clone.setAttribute('style', st.replace(/display\s*:\s*none;?/gi, ''));
+    const stl = clone.getAttribute('style');
+    if (stl) clone.setAttribute('style', stl.replace(/display\s*:\s*none;?/gi, ''));
+    await inlineExternalUse(clone);
     fixRefs(clone);
-    return ser.serializeToString(clone);
+    return { code: ser.serializeToString(clone), anim };
   }
 
   function symbolToSvg(sym) {
@@ -146,29 +260,43 @@
   }
 
   async function fetchSvg(url) {
-    try {
-      const r = await fetch(url);
-      const t = await r.text();
-      return /<svg[\s>]/i.test(t) ? t : null;
-    } catch { return null; }
+    if (/^data:/i.test(url)) {
+      try {
+        const i = url.indexOf(','), meta = url.slice(0, i), body = url.slice(i + 1);
+        const t = /;base64/i.test(meta)
+          ? new TextDecoder().decode(Uint8Array.from(atob(body), c => c.charCodeAt(0)))
+          : decodeURIComponent(body);
+        if (/<svg[\s>]/i.test(t)) return t;
+      } catch {}
+    }
+    const tries = [{}, { credentials: 'include' }, { credentials: 'omit', referrerPolicy: 'no-referrer' }, { cache: 'force-cache' }];
+    for (const o of tries) {
+      try {
+        const r = await fetch(url, o);
+        if (!r.ok) continue;
+        const t = await r.text();
+        if (/<svg[\s>]/i.test(t)) return t;
+      } catch {}
+    }
+    return null;
   }
 
   const isSvgUrl = u => /^data:image\/svg\+xml/i.test(u) || /\.svg($|[?#])/i.test(u);
   const fileName = u => { try { return decodeURIComponent(new URL(u, location.href).pathname.split('/').pop() || '').replace(/\.svg$/i, ''); } catch { return ''; } };
 
   async function collect() {
-    document.querySelectorAll('svg').forEach(svg => {
-      if (svg.parentElement && svg.parentElement.closest('svg')) return;
+    for (const svg of [...document.querySelectorAll('svg')]) {
+      if (svg.parentElement && svg.parentElement.closest('svg')) continue;
       const syms = svg.querySelectorAll(':scope > symbol, :scope > defs > symbol');
       if (syms.length) {
         syms.forEach(sym => add({ kind: 'sprite', name: sym.id || `symbol-${++counters.sprite}`, code: symbolToSvg(sym) }));
-        return;
+        continue;
       }
-      if (!svg.children.length) return;
+      if (!svg.children.length) continue;
       const t = svg.querySelector(':scope > title');
       const name = svg.getAttribute('aria-label') || (t && t.textContent.trim()) || svg.id || `svg-${++counters.inline}`;
-      try { add({ kind: 'inline', name, code: normalize(svg) }); } catch {}
-    });
+      try { const n = await normalize(svg); add({ kind: 'inline', name, code: n.code, anim: n.anim }); } catch {}
+    }
 
     const remote = new Map();
     document.querySelectorAll('img').forEach(img => {
@@ -203,14 +331,38 @@
 
   async function copy(text) {
     try { await navigator.clipboard.writeText(text); return true; } catch {}
-    const ta = h('textarea', { style: 'position:fixed;top:0;opacity:0' });
+    // Dự phòng: textarea nằm trong shadow root (tránh bị trang chặn focus)
+    const ta = h('textarea', { style: 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px' });
     ta.value = text;
-    document.body.appendChild(ta);
+    app.append(ta);
+    ta.focus();
     ta.select();
+    try { ta.setSelectionRange(0, text.length); } catch {}
     let ok = false;
     try { ok = document.execCommand('copy'); } catch {}
     ta.remove();
     return ok;
+  }
+
+  // Nếu mọi cách tự động đều thất bại -> hiện hộp để người dùng giữ và sao chép tay
+  async function doCopy(text, okMsg) {
+    if (await copy(text)) return say(okMsg);
+    manualCopy(text);
+  }
+
+  function manualCopy(text) {
+    const ta = h('textarea', { class: 'manual', readonly: true });
+    ta.value = text;
+    sheet.replaceChildren(h('div', { class: 'panel' },
+      h('div', { class: 'grab' }),
+      h('div', { class: 'ph' }, h('b', {}, 'Sao chép thủ công')),
+      h('p', { class: 'note' }, 'Trình duyệt chặn sao chép tự động. Nhấn giữ trong ô bên dưới → Chọn tất cả → Sao chép.'),
+      ta,
+      h('div', { class: 'acts' },
+        h('button', { class: 'btn pri', onclick: () => { ta.focus(); ta.select(); try { ta.setSelectionRange(0, text.length); } catch {} } }, 'Chọn tất cả'),
+        h('button', { class: 'btn', onclick: () => sheet.classList.remove('show') }, 'Đóng'))));
+    sheet.classList.add('show');
+    setTimeout(() => { ta.focus(); ta.select(); }, 50);
   }
 
   async function toPng(it) {
@@ -268,18 +420,18 @@
   const CSS = `
 :host{all:initial}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-button,input{font:inherit;color:inherit}
+button,input,textarea{font:inherit;color:inherit}
 button{cursor:pointer;background:none;border:0}
 .app{--bg:#f5f4f0;--sf:#fff;--ink:#17191e;--mu:#6c7079;--ln:#e3e1da;--ac:#d9480f;--aci:#fff;
 position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);
 font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
 @media(prefers-color-scheme:dark){.app{--bg:#111215;--sf:#1a1c20;--ink:#ecebe8;--mu:#9a9da5;--ln:#2a2d33;--ac:#ff8a5c;--aci:#1a0d06}}
-header{display:flex;align-items:center;gap:12px;padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 10px}
+header{flex:none;display:flex;align-items:center;gap:12px;padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 10px}
 header div{flex:1;min-width:0}
 h1{font-size:19px;font-weight:650;letter-spacing:-.01em}
 header p{font-size:12.5px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .x{width:40px;height:40px;border-radius:50%;border:1px solid var(--ln);background:var(--sf);display:grid;place-items:center}
-.tools{padding:0 16px 8px;display:flex;flex-direction:column;gap:10px}
+.tools{flex:none;padding:0 16px 8px;display:flex;flex-direction:column;gap:10px}
 .search{height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--sf);padding:0 14px;font-size:16px;width:100%;outline:0}
 .search:focus{border-color:var(--ac)}
 .row{display:flex;gap:8px;align-items:center}
@@ -289,21 +441,29 @@ header p{font-size:12.5px;color:var(--mu);white-space:nowrap;overflow:hidden;tex
 .chip.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 .chip small{opacity:.7;margin-left:5px;font-size:12px}
 .all{flex:none;height:34px;padding:0 4px;font-size:13.5px;font-weight:600;color:var(--ac)}
-main{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:6px 16px calc(env(safe-area-inset-bottom,0px) + 96px);
-display:flex;flex-wrap:wrap;gap:12px;align-content:flex-start;min-height:0}
-.card{position:relative;display:flex;flex-direction:column;flex:1 1 150px;min-width:0;max-width:230px;background:var(--sf);border:1px solid var(--ln);border-radius:14px}
+.tg{flex:none;height:32px;padding:0 13px 0 9px;border-radius:16px;border:1px solid var(--ln);background:var(--sf);font-size:13px;display:flex;gap:7px;align-items:center}
+.tg i{width:17px;height:17px;border-radius:5px;border:1.5px solid var(--mu);display:grid;place-items:center;color:transparent}
+.tg.on i{background:var(--ac);border-color:var(--ac);color:var(--aci)}
+.tg svg{width:12px;height:12px}
+.hint{font-size:12.5px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:6px 16px calc(env(safe-area-inset-bottom,0px) + 96px);
+display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;align-content:start;align-items:start}
+.card{position:relative;display:flex;flex-direction:column;min-width:0;background:var(--sf);border:1px solid var(--ln);border-radius:14px}
 .card.on{border-color:var(--ac);box-shadow:0 0 0 1px var(--ac)}
-.thumb{display:block;position:relative;flex:none;width:100%;height:150px;cursor:pointer;border-radius:13px 13px 0 0;overflow:hidden}
+.thumb{display:block;position:relative;flex:none;width:100%;height:150px;min-height:150px;cursor:pointer;border-radius:13px 13px 0 0;overflow:hidden}
 .thumb,.p-check{background-color:#fff;background-image:conic-gradient(#eceae5 25%,transparent 0 50%,#eceae5 0 75%,transparent 0);background-size:16px 16px}
 .thumb img{display:block;width:100%;height:100%;object-fit:contain;padding:16px;box-sizing:border-box}
-.chk{position:absolute;top:6px;left:6px;width:34px;height:34px;display:grid;place-items:center}
+.chk{position:absolute;top:6px;left:6px;width:34px;height:34px;display:grid;place-items:center;z-index:2}
 .chk i{width:24px;height:24px;border-radius:7px;border:1.5px solid rgba(0,0,0,.28);background:rgba(255,255,255,.92);display:grid;place-items:center;color:transparent}
 .card.on .chk i{background:var(--ac);border-color:var(--ac);color:var(--aci)}
 .chk svg{width:15px;height:15px}
+.bd{position:absolute;top:8px;right:8px;display:flex;gap:4px;z-index:2;pointer-events:none}
+.bd span{height:22px;padding:0 7px;border-radius:11px;background:rgba(23,25,30,.82);color:#fff;font-size:11.5px;font-weight:600;display:flex;align-items:center}
+.bd .an{background:var(--ac);color:var(--aci)}
 .meta{flex:none;padding:10px 12px 11px;border-top:1px solid var(--ln)}
 .meta b{display:block;font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .meta span{font-size:12px;color:var(--mu)}
-.empty{flex:1 1 100%;text-align:center;color:var(--mu);padding:64px 24px}
+.empty{grid-column:1/-1;text-align:center;color:var(--mu);padding:64px 24px}
 .empty b{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
 .sel{position:absolute;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);max-width:536px;margin:0 auto;
 background:var(--ink);color:var(--bg);border-radius:16px;padding:8px 8px 8px 16px;display:flex;align-items:center;gap:6px;
@@ -331,6 +491,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px;margi
 dt{color:var(--mu)}dd{word-break:break-all}
 pre{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);border:1px solid var(--ln);border-radius:10px;
 padding:10px 12px;max-height:150px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin-bottom:12px;user-select:text;-webkit-user-select:text}
+.manual{display:block;width:100%;height:220px;resize:none;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);
+border:1px solid var(--ln);border-radius:10px;padding:10px 12px;margin-bottom:12px;user-select:text;-webkit-user-select:text}
 .note{font-size:13px;color:var(--mu);margin-bottom:12px}
 .acts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .btn{height:46px;border-radius:12px;border:1px solid var(--ln);background:var(--sf);font-weight:600;font-size:14.5px;display:flex;align-items:center;justify-content:center;gap:8px}
@@ -347,7 +509,7 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
 
   await collect();
 
-  const state = { filter: 'all', q: '' };
+  const state = { filter: 'all', q: '', dedupe: true };
   const selected = new Set();
   const cards = new Map();
 
@@ -359,10 +521,18 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
   const onKey = e => { if (e.key === 'Escape') sheet.classList.contains('show') ? sheet.classList.remove('show') : close(); };
   addEventListener('keydown', onKey);
 
+  const base = () => state.dedupe ? items.filter(i => i.dupOf == null) : items;
+  const visible = () => base().filter(it =>
+    (state.filter === 'all' || (state.filter === 'anim' ? it.anim : it.kind === state.filter)) &&
+    (!state.q || it.name.toLowerCase().includes(state.q)));
+
   const sub = h('p', {}, location.hostname);
   const search = h('input', { class: 'search', type: 'search', placeholder: 'Tìm theo tên…', oninput: e => { state.q = e.target.value.trim().toLowerCase(); render(); } });
   const chips = h('div', { class: 'chips' });
   const allBtn = h('button', { class: 'all', onclick: toggleAll }, 'Chọn hết');
+  const dedupeBtn = h('button', { class: 'tg on', 'aria-pressed': 'true', onclick: toggleDedupe },
+    h('i', { html: ico('check') }), 'Ẩn icon trùng');
+  const hint = h('span', { class: 'hint' });
   const grid = h('main');
   const selCount = h('span');
   const selbar = h('div', { class: 'sel' },
@@ -374,27 +544,41 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
   app.replaceChildren(
     h('header', {}, h('div', {}, h('h1', {}, 'Trình trích xuất SVG'), sub),
       h('button', { class: 'x', 'aria-label': 'Đóng', onclick: close, html: ico('close') })),
-    h('div', { class: 'tools' }, search, h('div', { class: 'row' }, chips, allBtn)),
+    h('div', { class: 'tools' }, search,
+      h('div', { class: 'row' }, chips, allBtn),
+      h('div', { class: 'row' }, dedupeBtn, hint)),
     grid, selbar, sheet, toast);
 
-  const visible = () => items.filter(it =>
-    (state.filter === 'all' || it.kind === state.filter) && (!state.q || it.name.toLowerCase().includes(state.q)));
+  function toggleDedupe() {
+    state.dedupe = !state.dedupe;
+    dedupeBtn.classList.toggle('on', state.dedupe);
+    dedupeBtn.setAttribute('aria-pressed', state.dedupe);
+    if (state.dedupe) items.forEach(i => i.dupOf != null && selected.delete(i.id));
+    renderChips();
+    render();
+    syncSel();
+  }
 
   function renderChips() {
     chips.replaceChildren();
-    const defs = [['all', 'Tất cả'], ...Object.entries(KIND)];
+    const b = base();
+    const defs = [['all', 'Tất cả'], ...Object.entries(KIND), ['anim', 'Hiệu ứng']];
     defs.forEach(([k, label]) => {
-      const n = k === 'all' ? items.length : items.filter(i => i.kind === k).length;
+      const n = k === 'all' ? b.length : k === 'anim' ? b.filter(i => i.anim).length : b.filter(i => i.kind === k).length;
       if (k !== 'all' && !n) return;
-      chips.append(h('button', { class: 'chip' + (state.filter === k ? ' on' : ''), onclick: () => { state.filter = k; renderChips(); render(); } }, label, h('small', {}, n)));
+      chips.append(h('button', { class: 'chip' + (state.filter === k ? ' on' : ''), onclick: () => { state.filter = k; renderChips(); render(); syncSel(); } }, label, h('small', {}, n)));
     });
+    if (state.filter !== 'all' && !chips.querySelector('.on')) { state.filter = 'all'; renderChips(); }
   }
 
   function render() {
     grid.replaceChildren();
     cards.clear();
     const list = visible();
-    sub.textContent = `${location.hostname} · ${items.length} SVG`;
+    const dupTotal = items.filter(i => i.dupOf != null).length;
+    sub.textContent = `${location.hostname} · ${base().length} SVG`;
+    hint.textContent = !dupTotal ? 'Không có icon trùng'
+      : state.dedupe ? `Đã ẩn ${dupTotal} bản trùng` : `${dupTotal} icon trùng đang hiển thị`;
     if (!list.length) {
       grid.append(h('div', { class: 'empty' }, h('b', {}, items.length ? 'Không có kết quả' : 'Không tìm thấy SVG nào'),
         items.length ? 'Thử đổi bộ lọc hoặc từ khóa.' : 'Trang này không nhúng SVG hoặc chúng được tải sau. Cuộn trang rồi chạy lại.'));
@@ -402,8 +586,13 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
     }
     list.forEach(it => {
       const dim = it.w ? `${it.w}×${it.h}` : '—';
+      const badges = [];
+      if (state.dedupe && it.dups) badges.push(h('span', {}, `×${it.dups + 1}`));
+      if (!state.dedupe && it.dupOf != null) badges.push(h('span', {}, 'Trùng'));
+      if (it.anim) badges.push(h('span', { class: 'an' }, '✦ Động'));
       const c = h('article', { class: 'card' + (selected.has(it.id) ? ' on' : '') },
         h('button', { class: 'chk', 'aria-label': 'Chọn', onclick: () => toggle(it.id) }, h('i', { html: ico('check') })),
+        badges.length ? h('div', { class: 'bd' }, badges) : null,
         h('div', { class: 'thumb', role: 'button', tabindex: '0', 'aria-label': it.name, onclick: () => openSheet(it) },
           h('img', { src: it.uri, alt: '', decoding: 'async' })),
         h('div', { class: 'meta' }, h('b', {}, it.name), h('span', {}, `${KIND[it.kind]} · ${dim}`)));
@@ -460,15 +649,17 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
       h('dt', {}, 'Loại'), h('dd', {}, KIND[it.kind]),
       h('dt', {}, 'Kích thước'), h('dd', {}, it.w ? `${it.w} × ${it.h}` : 'Không xác định'),
       it.code ? [h('dt', {}, 'Dung lượng'), h('dd', {}, fmtBytes(new Blob([it.code]).size))] : null,
+      it.anim ? [h('dt', {}, 'Hiệu ứng'), h('dd', {}, 'Có (đã giữ trong mã SVG)')] : null,
+      it.dups ? [h('dt', {}, 'Trùng lặp'), h('dd', {}, `${it.dups} bản giống nhau`)] : null,
       it.url ? [h('dt', {}, 'Nguồn'), h('dd', {}, it.url.startsWith('data:') ? 'Data URI' : it.url)] : null);
 
     const acts = h('div', { class: 'acts' });
     if (it.code) {
       acts.append(
-        h('button', { class: 'btn pri', html: ico('copy') + 'Sao chép mã', onclick: async () => say(await copy(it.code) ? 'Đã sao chép mã SVG' : 'Không sao chép được') }),
+        h('button', { class: 'btn pri', html: ico('copy') + 'Sao chép mã', onclick: () => doCopy(it.code, 'Đã sao chép mã SVG') }),
         h('button', { class: 'btn', html: ico('download') + 'Tải SVG', onclick: () => { save(new Blob([it.code], { type: 'image/svg+xml' }), fileOf(it)); say('Đã tải ' + fileOf(it)); } }),
         h('button', { class: 'btn', html: ico('image') + 'Tải PNG', onclick: async () => {
-          try { save(await toPng(it), slug(it.name) + '.png'); say('Đã tải PNG'); } catch { say('Không xuất được PNG'); }
+          try { save(await toPng(it), slug(it.name) + '.png'); say(it.anim ? 'Đã tải PNG (khung đầu tiên)' : 'Đã tải PNG'); } catch { say('Không xuất được PNG'); }
         } }),
         h('button', { class: 'btn', html: ico('share') + 'Chia sẻ', onclick: async () => {
           const f = new File([it.code], fileOf(it), { type: 'image/svg+xml' });
@@ -477,10 +668,10 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
             else { save(f, fileOf(it)); say('Thiết bị không hỗ trợ chia sẻ, đã tải xuống'); }
           } catch {}
         } }),
-        h('button', { class: 'btn', style: 'grid-column:1/-1', html: ico('link') + 'Sao chép Data URI', onclick: async () => say(await copy(it.uri) ? 'Đã sao chép Data URI' : 'Không sao chép được') }));
+        h('button', { class: 'btn', style: 'grid-column:1/-1', html: ico('link') + 'Sao chép Data URI', onclick: () => doCopy(it.uri, 'Đã sao chép Data URI') }));
     } else {
       acts.append(
-        h('button', { class: 'btn pri', html: ico('link') + 'Sao chép liên kết', onclick: async () => say(await copy(it.url) ? 'Đã sao chép liên kết' : 'Không sao chép được') }),
+        h('button', { class: 'btn pri', html: ico('link') + 'Sao chép liên kết', onclick: () => doCopy(it.url, 'Đã sao chép liên kết') }),
         h('button', { class: 'btn', html: ico('download') + 'Mở tệp gốc', onclick: () => open(it.url, '_blank', 'noopener') }));
     }
 
@@ -488,7 +679,7 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
       h('div', { class: 'grab' }),
       h('div', { class: 'ph' }, h('b', {}, it.name), h('span', {}, KIND[it.kind])),
       prev, seg, info,
-      it.code ? h('pre', {}, it.code) : h('p', { class: 'note' }, 'Không đọc được mã nguồn vì máy chủ chặn truy cập chéo nguồn (CORS). Bạn vẫn có thể mở tệp gốc.'),
+      it.code ? h('pre', {}, it.code) : h('p', { class: 'note' }, 'Không đọc được mã nguồn vì máy chủ chặn truy cập chéo nguồn (CORS). Bạn vẫn có thể sao chép liên kết hoặc mở tệp gốc.'),
       acts));
     sheet.classList.add('show');
   }

@@ -290,20 +290,20 @@ header p{font-size:12.5px;color:var(--mu);white-space:nowrap;overflow:hidden;tex
 .chip small{opacity:.7;margin-left:5px;font-size:12px}
 .all{flex:none;height:34px;padding:0 4px;font-size:13.5px;font-weight:600;color:var(--ac)}
 main{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:6px 16px calc(env(safe-area-inset-bottom,0px) + 96px);
-display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;align-content:start;grid-auto-rows:max-content;min-height:0}
-.card{position:relative;background:var(--sf);border:1px solid var(--ln);border-radius:14px;overflow:hidden}
+display:flex;flex-wrap:wrap;gap:12px;align-content:flex-start;min-height:0}
+.card{position:relative;display:flex;flex-direction:column;flex:1 1 150px;min-width:0;max-width:230px;background:var(--sf);border:1px solid var(--ln);border-radius:14px}
 .card.on{border-color:var(--ac);box-shadow:0 0 0 1px var(--ac)}
-.thumb{display:block;position:relative;width:100%;height:0;padding-top:100%;cursor:pointer}
+.thumb{display:block;position:relative;flex:none;width:100%;height:150px;cursor:pointer;border-radius:13px 13px 0 0;overflow:hidden}
 .thumb,.p-check{background-color:#fff;background-image:conic-gradient(#eceae5 25%,transparent 0 50%,#eceae5 0 75%,transparent 0);background-size:16px 16px}
-.thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;padding:16px;display:block}
+.thumb img{display:block;width:100%;height:100%;object-fit:contain;padding:16px;box-sizing:border-box}
 .chk{position:absolute;top:6px;left:6px;width:34px;height:34px;display:grid;place-items:center}
 .chk i{width:24px;height:24px;border-radius:7px;border:1.5px solid rgba(0,0,0,.28);background:rgba(255,255,255,.92);display:grid;place-items:center;color:transparent}
 .card.on .chk i{background:var(--ac);border-color:var(--ac);color:var(--aci)}
 .chk svg{width:15px;height:15px}
-.meta{padding:10px 12px 11px;border-top:1px solid var(--ln)}
+.meta{flex:none;padding:10px 12px 11px;border-top:1px solid var(--ln)}
 .meta b{display:block;font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .meta span{font-size:12px;color:var(--mu)}
-.empty{grid-column:1/-1;text-align:center;color:var(--mu);padding:64px 24px}
+.empty{flex:1 1 100%;text-align:center;color:var(--mu);padding:64px 24px}
 .empty b{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
 .sel{position:absolute;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);max-width:536px;margin:0 auto;
 background:var(--ink);color:var(--bg);border-radius:16px;padding:8px 8px 8px 16px;display:flex;align-items:center;gap:6px;
@@ -478,7 +478,7 @@ padding:10px 16px;border-radius:999px;font-size:13.5px;font-weight:600;opacity:0
           } catch {}
         } }),
         h('button', { class: 'btn', style: 'grid-column:1/-1', html: ico('link') + 'Sao chép Data URI', onclick: async () => say(await copy(it.uri) ? 'Đã sao chép Data URI' : 'Không sao chép được') }));
-                 } else {
+    } else {
       acts.append(
         h('button', { class: 'btn pri', html: ico('link') + 'Sao chép liên kết', onclick: async () => say(await copy(it.url) ? 'Đã sao chép liên kết' : 'Không sao chép được') }),
         h('button', { class: 'btn', html: ico('download') + 'Mở tệp gốc', onclick: () => open(it.url, '_blank', 'noopener') }));
